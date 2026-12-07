@@ -11,7 +11,7 @@
 - **零点快换夹具位图段 (`fixture_bitmap_seg`)**：基于整型位图索引零点夹具（`ZERO_POINT_96`、`PALLET_EROWA_148`、`SCHUNK_VERO_S` 等）与测量探头（`PROBE_OMP60`、`LASER_TOOL_SETTER`），支持 Tombstone 删标记与阈值压缩。
 - **WAL 乐观锁世代提交 (`shop_epoch_commit`)**：在 SQLite `PRAGMA journal_mode=WAL` 与 `BEGIN IMMEDIATE` 写锁内验证 `expected_revision`，提交新世代快照并向 `axis_spec_inverted`、`machining_slot_query`、`shop_index_receipt` 广播刷新 `config_hash`。
 - **主轴停机撤排回滚 (`spindle_fault_rollback`)**：响应主轴动平衡报警（`SPINDLE_VIBRATION_ISO10816`）或刀库卡刀（`TOOL_MAGAZINE_JAM`），签发主轴隔离单并原子回滚至指定健康世代。
-- **异构融合检索 (`machining_slot_query`)**：采用 Welford 单趟在线方差归约与零方差保护进行 Z-Score 归一化，结合 RRF（Reciprocal Rank Fusion）融合轴余量、主轴适应度与窗口紧迫度，保证空命中保护与单条/批推理一致性。
+- **异构融合检索 (`machining_slot_query`)**：采用 Welford 单趟在线方差归约与零方差保护进行 Z-Score 归一化，结合 RRF（Reciprocal Rank Fusion）融合轴余量、主轴适应度与窗口紧迫度，保证空命中保护与单条/批推理一致性。检索侧先按托盘快换（默认 15 分钟）或人工换装（默认 45 分钟）扣减同机相邻班换型准备时间再算可用工时，支持 `earliest_start_min`/`latest_finish_min` 单边时间界（`contain`/`intersect`）与长工单同机相邻班连用（逐班工装校验、逐交接点扣准备）。
 - **防篡改凭证与原子导出 (`shop_index_receipt`)**：以 SHA-256 链式记录每次世代提交与停机撤排凭证，支持 `tempfile + fsync + os.replace` 原子 JSON 快照导出。
 
 ## 目录结构
@@ -24,7 +24,7 @@
 ## 快速运行
 
 ```bash
-# 运行完整单元测试（49 项）
+# 运行完整单元测试（62 项）
 PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行端到端演示与降级边界验证

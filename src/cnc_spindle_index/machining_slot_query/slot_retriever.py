@@ -9,6 +9,7 @@ from cnc_spindle_index.machining_slot_query.contracts import (
     RankedSlotHit,
     SlotSearchQuery,
     WelfordSummary,
+    WorkWindowCandidate,
 )
 from cnc_spindle_index.mill_slot_stream.contracts import NormalizedSlotRecord
 
@@ -59,8 +60,11 @@ def zscore_normalize(values: Sequence[float], zero_var_eps: float = 1e-12) -> li
     return [(float(v) - summary.mean) / summary.stddev for v in values]
 
 
-def compute_channel_signals(slot: NormalizedSlotRecord, query: SlotSearchQuery) -> dict[str, float]:
-    """Compute raw heterogeneous retrieval signals for one machining slot."""
+def compute_channel_signals(
+    slot: NormalizedSlotRecord | WorkWindowCandidate,
+    query: SlotSearchQuery,
+) -> dict[str, float]:
+    """Compute raw heterogeneous retrieval signals for one machining slot or usable work window."""
     x_margin = max(0.0, slot.x_travel_mm - query.required_x_mm)
     y_margin = max(0.0, slot.y_travel_mm - query.required_y_mm)
     z_margin = max(0.0, slot.z_travel_mm - query.required_z_mm)
@@ -72,9 +76,11 @@ def compute_channel_signals(slot: NormalizedSlotRecord, query: SlotSearchQuery) 
     thermal_penalty = slot.thermal_offset_um * 3.0
     spindle_fitness = rpm_margin + load_headroom - thermal_penalty
 
-    duration_hours = max(0.0, float(slot.end_min - slot.start_min)) / 60.0
+    usable_minutes = float(getattr(slot, "usable_minutes", slot.end_min - slot.start_min))
+    usable_start = float(getattr(slot, "start_min", slot.start_min))
+    duration_hours = max(0.0, usable_minutes) / 60.0
     tool_headroom = float(max(0, slot.available_tools - query.required_tools)) * 0.5
-    earliness_bonus = max(0.0, (1440.0 - float(slot.start_min)) / 1440.0) * 5.0
+    earliness_bonus = max(0.0, (1440.0 - usable_start) / 1440.0) * 5.0
     window_urgency = duration_hours + tool_headroom + earliness_bonus
 
     return {
@@ -84,6 +90,108 @@ def compute_channel_signals(slot: NormalizedSlotRecord, query: SlotSearchQuery) 
     }
 
 
+def _window_identity(window: WorkWindowCandidate | NormalizedSlotRecord) -> tuple[str, ...]:
+    """Stable identity covering chained windows that share an anchor slot."""
+    if isinstance(window, WorkWindowCandidate):
+        return tuple(window.slot_ids)
+    return (window.slot_id,)
+
+
+def _ranked_hit_from_window(
+    rank: int,
+    window: WorkWindowCandidate | NormalizedSlotRecord,
+    fused_score: float,
+    channel: dict[str, float],
+) -> RankedSlotHit:
+    """Build a RankedSlotHit, populating prep/chaining metadata for work windows."""
+    if isinstance(window, WorkWindowCandidate):
+        return RankedSlotHit(
+            rank=rank,
+            slot_id=window.anchor_slot_id,
+            machine_id=window.machine_id,
+            start_min=window.raw_start_min,
+            end_min=window.raw_end_min,
+            fused_score=fused_score,
+            channel_scores=channel,
+            usable_start_min=window.start_min,
+            usable_end_min=window.end_min,
+            usable_minutes=window.usable_minutes,
+            prep_minutes=window.prep_minutes,
+            changeover_modes=window.changeover_modes,
+            slot_ids=window.slot_ids,
+            span_shift_count=window.span_shift_count,
+        )
+    return RankedSlotHit(
+        rank=rank,
+        slot_id=window.slot_id,
+        machine_id=window.machine_id,
+        start_min=window.start_min,
+        end_min=window.end_min,
+        fused_score=fused_score,
+        channel_scores=channel,
+    )
+
+
+def fuse_work_windows(
+    windows: Sequence[WorkWindowCandidate],
+    query: SlotSearchQuery,
+    weights: dict[str, float] | None = None,
+    rrf_k: int = 60,
+    zero_var_eps: float = 1e-12,
+) -> list[RankedSlotHit]:
+    """Rank prep-adjusted single/chained work windows deterministically via RRF or Z-Score."""
+    if not windows:
+        return []
+
+    ordered_windows = sorted(windows, key=_window_identity)
+    active_weights = dict(DEFAULT_WEIGHTS)
+    if weights:
+        active_weights.update(weights)
+
+    per_window_channels = {
+        _window_identity(window): compute_channel_signals(window, query) for window in ordered_windows
+    }
+    channels = ("axis_headroom", "spindle_fitness", "window_urgency")
+    mode = query.fusion_mode.lower().strip()
+
+    fused_map: dict[tuple[str, ...], float] = {
+        _window_identity(window): 0.0 for window in ordered_windows
+    }
+    if mode == "zscore":
+        for ch in channels:
+            raw_vec = [per_window_channels[_window_identity(window)][ch] for window in ordered_windows]
+            z_vec = zscore_normalize(raw_vec, zero_var_eps=zero_var_eps)
+            w = float(active_weights.get(ch, 0.0))
+            for window, z_val in zip(ordered_windows, z_vec):
+                fused_map[_window_identity(window)] += w * z_val
+    else:
+        for ch in channels:
+            ranked_ch = sorted(
+                ordered_windows,
+                key=lambda win: (-per_window_channels[_window_identity(win)][ch], _window_identity(win)),
+            )
+            w = float(active_weights.get(ch, 0.0))
+            for rank_idx, window in enumerate(ranked_ch, start=1):
+                fused_map[_window_identity(window)] += w * (1.0 / (float(rrf_k) + float(rank_idx)))
+
+    sorted_windows = sorted(
+        ordered_windows,
+        key=lambda win: (-fused_map[_window_identity(win)], _window_identity(win)),
+    )
+    top_k = max(1, int(query.top_k))
+    hits: list[RankedSlotHit] = []
+    for idx, window in enumerate(sorted_windows[:top_k], start=1):
+        hits.append(
+            _ranked_hit_from_window(
+                rank=idx,
+                window=window,
+                fused_score=fused_map[_window_identity(window)],
+                channel=per_window_channels[_window_identity(window)],
+            )
+        )
+    return hits
+
+
 def fuse_candidate_slots(
     candidates: Sequence[NormalizedSlotRecord],
     query: SlotSearchQuery,
@@ -91,7 +199,7 @@ def fuse_candidate_slots(
     rrf_k: int = 60,
     zero_var_eps: float = 1e-12,
 ) -> list[RankedSlotHit]:
-    """Rank candidate slots deterministically with RRF or Welford Z-Score heterogeneous fusion."""
+    """Rank raw candidate slots deterministically (legacy slot-level path, no prep deduction)."""
     if not candidates:
         return []
 

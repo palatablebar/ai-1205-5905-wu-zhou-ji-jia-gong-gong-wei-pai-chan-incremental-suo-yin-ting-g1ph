@@ -33,3 +33,35 @@
 - `cnc_epoch_snapshots`：世代历史快照表（`epoch_id`, `revision`, `config_hash`, `parent_epoch_id`, `status`, `snapshot_json`, `created_at`）。
 - `cnc_quarantined_spindles`：主轴停机隔离单表（`ticket_id`, `machine_id`, `fault_code`, `severity`, `target_epoch_id`, `quarantined_at`, `active`）。
 - `cnc_receipts`：链式凭证表（`receipt_id`, `event_type`, `epoch_id`, `revision`, `config_hash`, `prev_receipt_hash`, `receipt_hash`, `payload_json`, `created_at`）。
+
+## 3. 检索侧工时与换型契约（`machining_slot_query`）
+
+### SlotSearchQuery 扩展字段
+
+| 字段 | 类型 | 约束/默认 | 说明 |
+|---|---|---|---|
+| `required_duration_min` | `int` | `>= 0`，默认 `0` | 工单所需加工分钟数，按扣减准备后的 `usable_minutes` 判定 |
+| `earliest_start_min` | `int \| None` | 默认 `None` | 单边最早开工界（分钟） |
+| `latest_finish_min` | `int \| None` | 默认 `None` | 单边最晚完工界（分钟） |
+| `boundary_mode` | `str` | `contain`（默认）/ `intersect` | 单边界语义：整段含入或时段相交 |
+| `allow_shift_chaining` | `bool` | 默认 `true` | 是否允许长工单连用同机相邻班 |
+| `apply_changeover_prep` | `bool` | 默认 `true` | 是否在算可用工时前扣减换型准备时间 |
+
+### ChangeoverPolicy（换型准备策略，`cnc_defaults.json -> changeover`）
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `pallet_quick_change_min` | `15` | 相邻两班均携带托盘快换夹具（`PALLET_EROWA_148`/`ZERO_POINT_96`/`SCHUNK_VERO_S`）时扣减的托盘快换分钟 |
+| `manual_swap_min` | `45` | 其他夹具交接情形扣减的人工换装分钟 |
+| `pallet_fixture_keys` | 见配置 | 识别托盘快换能力的夹具键集合 |
+
+### WorkWindowCandidate / RankedSlotHit 工时字段
+
+| 字段 | 说明 |
+|---|---|
+| `start_min` / `end_min` | 原始半开排班窗（ booked 边界） |
+| `usable_start_min` / `usable_end_min` | 扣减准备后的可用半开工时窗；首班 `usable_start = start` |
+| `usable_minutes` | 可用工时 = 原始时长 − 累计准备分钟 |
+| `prep_minutes` | 该窗累计扣减的换型准备分钟 |
+| `changeover_modes` | 各交接点类型：`SHIFT_START` / `PALLET_QUICK_CHANGE` / `MANUAL_SWAP` / `CONTIGUOUS_SHIFT` |
+| `slot_ids` / `span_shift_count` | 连用窗覆盖的工位槽 ID 与班次数；单班窗 `span_shift_count = 1` |

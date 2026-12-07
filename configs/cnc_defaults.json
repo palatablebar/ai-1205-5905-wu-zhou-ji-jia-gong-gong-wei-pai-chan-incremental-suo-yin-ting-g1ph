@@ -20,5 +20,10 @@
   "bitmap_segment": {
     "compaction_tombstone_ratio": 0.30,
     "min_compaction_slots": 4
+  },
+  "changeover": {
+    "pallet_quick_change_min": 15,
+    "manual_swap_min": 45,
+    "pallet_fixture_keys": ["PALLET_EROWA_148", "ZERO_POINT_96", "SCHUNK_VERO_S"]
   }
 }

@@ -24,4 +24,6 @@
 - `POST /api/v1/cnc/slots/commit`：请求体 `{workcenters, deltas, expected_revision?, strict_stream?}`；成功返回 `200`，版本冲突返回 `409`，非法窗口或档期重叠返回 `422`。
 - `POST /api/v1/cnc/spindle/rollback`：请求体 `{machine_id, fault_code, vibration_mm_s?, target_epoch_id?, expected_revision?}`；成功返回 `200`，未知报警码返回 `422`，目标世代不存在返回 `404`。
 - `POST /api/v1/cnc/slots/search`：支持单条工单检索或 `{"queries": [...]}` 批量检索；若携带过期 `expected_config_hash` 返回 `409`，无匹配工位返回 `200` 且 `degraded_reason="NO_MATCHING_SLOTS"`。
+  - 检索请求扩展字段：`required_duration_min`（工单加工时长，分钟）、`earliest_start_min` / `latest_finish_min`（单边最早开工/最晚完工约束）、`boundary_mode`（`contain` 整段落在界内，默认；`intersect` 与界内时段有交集即可）、`allow_shift_chaining`（是否允许同机相邻班连用，默认 `true`）、`apply_changeover_prep`（是否先扣换型准备时间，默认 `true`）；`boundary_mode` 非法返回 `422`。
+  - 命中结果在原排班窗 `start_min`/`end_min` 之外，额外返回 `usable_start_min`/`usable_end_min`/`usable_minutes`（扣减准备时间后的可用工时窗）、`prep_minutes`、`changeover_modes`（`PALLET_QUICK_CHANGE` / `MANUAL_SWAP` / `SHIFT_START`）、`slot_ids` 与 `span_shift_count`（连用班次数）。
 - `GET /api/v1/cnc/receipts`：支持可选查询参数 `event_type`、`epoch_id`、`export_path`（触发原子 JSON 导出）。

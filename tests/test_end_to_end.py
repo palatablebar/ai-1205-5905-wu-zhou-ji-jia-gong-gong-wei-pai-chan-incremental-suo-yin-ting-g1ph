@@ -230,6 +230,96 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(engine.query_service.active_config_hash, res.config_hash)
         self.assertEqual(engine.receipt_service.active_config_hash, res.config_hash)
 
+    def test_changeover_prep_and_adjacent_shift_chaining_over_http(self) -> None:
+        """Prep minutes are reserved before usable time, and long orders chain adjacent shifts."""
+        db = Path(self._tmp.name) / "prep_chain.db"
+        engine = CncWorkbenchEngine(db_path=db, config_dir=self.root / "configs")
+        server = create_http_server("127.0.0.1", 0, engine)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            st, ep1 = _http_json(
+                f"{base}/api/v1/cnc/slots/commit",
+                method="POST",
+                payload={"workcenters": self.workcenters, "deltas": self.deltas_doc["epoch_1_deltas"]},
+            )
+            self.assertEqual(st, 200)
+            st, ep2 = _http_json(
+                f"{base}/api/v1/cnc/slots/commit",
+                method="POST",
+                payload={
+                    "workcenters": self.workcenters,
+                    "deltas": self.deltas_doc["epoch_2_deltas"],
+                    "expected_revision": ep1["revision"],
+                },
+            )
+            self.assertEqual(st, 200)
+
+            # Long workorder (900 min) can only fit via same-machine adjacent-shift chains.
+            st, long_res = _http_json(
+                f"{base}/api/v1/cnc/slots/search",
+                method="POST",
+                payload={
+                    "query_id": "Q-LONG",
+                    "required_duration_min": 900,
+                    "top_k": 10,
+                    "expected_config_hash": ep2["config_hash"],
+                },
+            )
+            self.assertEqual(st, 200)
+            chains = [h for h in long_res["hits"] if h["span_shift_count"] == 2]
+            self.assertTrue(chains)
+            for hit in chains:
+                # 960 booked minutes minus the pallet quick-change reserve at the shift boundary.
+                self.assertEqual(hit["prep_minutes"], 15)
+                self.assertEqual(hit["usable_minutes"], 945)
+                self.assertEqual(len(hit["slot_ids"]), 2)
+                self.assertIn("PALLET_QUICK_CHANGE", hit["changeover_modes"])
+
+            # Single-sided latest-finish bound is honored; only first shifts finish by minute 480.
+            st, bounded = _http_json(
+                f"{base}/api/v1/cnc/slots/search",
+                method="POST",
+                payload={"query_id": "Q-LATE", "latest_finish_min": 480, "top_k": 10},
+            )
+            self.assertEqual(st, 200)
+            single = [h for h in bounded["hits"] if h["span_shift_count"] == 1]
+            self.assertTrue(single)
+            self.assertTrue(all(h["end_min"] <= 480 for h in single))
+
+            # Invalid boundary_mode is rejected as a 422 contract error.
+            st, bad = _http_json(
+                f"{base}/api/v1/cnc/slots/search",
+                method="POST",
+                payload={"query_id": "Q-BAD", "boundary_mode": "sideways"},
+            )
+            self.assertEqual(st, 422)
+
+            # Prep can be disabled explicitly, restoring the full booked 480 minutes.
+            st, no_prep = _http_json(
+                f"{base}/api/v1/cnc/slots/search",
+                method="POST",
+                payload={
+                    "query_id": "Q-NO-PREP",
+                    "apply_changeover_prep": False,
+                    "top_k": 20,
+                },
+            )
+            self.assertEqual(st, 200)
+            second_shift = next(
+                h
+                for h in no_prep["hits"]
+                if h["slot_id"] == "SLOT-DMU50-SHIFT2" and h["span_shift_count"] == 1
+            )
+            self.assertEqual(second_shift["prep_minutes"], 0)
+            self.assertEqual(second_shift["usable_minutes"], 480)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()

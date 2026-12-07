@@ -37,6 +37,10 @@
 | 多路异构分数融合与位置纠偏 | 异构评分融合 | 针对不同量纲的轴余量、主轴适应度与窗口紧迫度通道执行 RRF 倒数秩融合与 Z-Score 标准化融合 | `src/cnc_spindle_index/machining_slot_query/slot_retriever.py:87` | `tests/test_machining_slot_query.py::TestMachiningSlotQuery::test_rrf_and_zscore_heterogeneous_fusion_scale_invariance` |
 | 单条与拼批推理结果一致性 | 批推理一致性 | 单条检索与批量检索复用无状态纯函数评分路径，消除跨请求统计串扰保证排序严格一致 | `src/cnc_spindle_index/machining_slot_query/service.py:160` | `tests/test_machining_slot_query.py::TestMachiningSlotQuery::test_batch_vs_single_inference_invariance` |
 | 版本与参数变更缓存自动失效 | 多模块哈希同步 | 世代提交与主轴回滚同步刷新 `axis_spec_inverted`、`machining_slot_query`、`shop_index_receipt` 的 `config_hash`，过期查询直接报错拦截 | `src/cnc_spindle_index/shop_epoch_commit/service.py:56` | `tests/test_shop_epoch_commit.py::TestShopEpochCommit::test_config_hash_broadcast_across_three_modules` |
+| 相邻班换型准备时间先扣后算 | 可用工时口径 | 同机相邻班交接先按托盘快换/人工换装扣减准备分钟，再以 `usable_minutes` 评估工单时长与时间界；准备余量在检索侧统一扣减，避免排班预留与检索口径不一致 | `src/cnc_spindle_index/machining_slot_query/work_window.py:22` | `tests/test_work_window_prep.py::TestWorkWindowPreparationAndChaining::test_adjacent_shift_prep_deducted_before_usable_minutes` |
+| 长工单同机相邻班连用 | 跨班整段工装与工时约束 | 仅对严格紧邻的同机班次构建连用窗，逐班校验夹具/探头/刀位，逐交接点扣减准备时间；非紧邻班次与工装断档班次不得连用 | `src/cnc_spindle_index/machining_slot_query/work_window.py:128` | `tests/test_work_window_prep.py::TestWorkWindowPreparationAndChaining::test_long_workorder_chains_adjacent_same_machine_shifts` |
+| 单边最早开工/最晚完工约束 | 检索时间界完备性 | 单边界按 `contain`/`intersect` 语义纳入过滤，双侧 containment 窗继续生效，避免只给单边界时候选被漏检 | `src/cnc_spindle_index/machining_slot_query/work_window.py:83` | `tests/test_work_window_prep.py::TestWorkWindowPreparationAndChaining::test_earliest_start_bound_is_honored_contain_mode` |
+| 索引更新后旧候选排序失效 | 世代缓存一致性 | `refresh_epoch_binding` 清空查询响应缓存，索引重建后的扣准备/连用/融合结果在新 `config_hash` 下重算 | `src/cnc_spindle_index/machining_slot_query/service.py:60` | `tests/test_work_window_prep.py::TestWorkWindowPreparationAndChaining::test_index_refresh_invalidates_cached_candidate_ordering` |
 
 ## 4. 核心不变式与一致性约束
 

@@ -9,15 +9,17 @@ from cnc_spindle_index.axis_spec_inverted.service import AxisSpecInvertedService
 from cnc_spindle_index.fixture_bitmap_seg.contracts import FixtureBitmapQuery
 from cnc_spindle_index.fixture_bitmap_seg.service import FixtureBitmapSegService
 from cnc_spindle_index.machining_slot_query.contracts import (
+    ChangeoverPolicy,
     SlotSearchQuery,
     SlotSearchResponse,
     WelfordSummary,
 )
 from cnc_spindle_index.machining_slot_query.slot_retriever import (
-    fuse_candidate_slots,
+    fuse_work_windows,
     welford_online_stats,
     zscore_normalize,
 )
+from cnc_spindle_index.machining_slot_query.work_window import build_work_windows
 
 
 class MachiningSlotQueryService:
@@ -30,12 +32,14 @@ class MachiningSlotQueryService:
         rrf_k: int = 60,
         zero_var_eps: float = 1e-12,
         channel_weights: dict[str, float] | None = None,
+        changeover_policy: ChangeoverPolicy | None = None,
     ) -> None:
         self._axis_service = axis_service
         self._bitmap_service = bitmap_service
         self.rrf_k = int(rrf_k)
         self.zero_var_eps = float(zero_var_eps)
         self.channel_weights = dict(channel_weights) if channel_weights else None
+        self.changeover_policy = changeover_policy or ChangeoverPolicy()
         self._active_epoch_id = axis_service.active_epoch_id
         self._active_revision = axis_service.active_revision
         self._active_config_hash = axis_service.active_config_hash
@@ -58,6 +62,7 @@ class MachiningSlotQueryService:
         self._active_epoch_id = epoch_id
         self._active_revision = revision
         self._active_config_hash = config_hash
+        # Rebuilding the schedule index changes candidate ordering: cached rankings are stale.
         self._query_cache.clear()
 
     def _cache_key(self, query: SlotSearchQuery) -> tuple[object, ...]:
@@ -77,10 +82,37 @@ class MachiningSlotQueryService:
             query.excluded_machines,
             query.top_k,
             query.fusion_mode,
+            query.required_duration_min,
+            query.earliest_start_min,
+            query.latest_finish_min,
+            query.boundary_mode,
+            query.allow_shift_chaining,
+            query.apply_changeover_prep,
         )
 
+    def _matching_slots(self, query: SlotSearchQuery) -> list:
+        """Axis-inverted kinematic/tool filtering plus fixture bitmap intersection."""
+        axis_spec = AxisFilterSpec(
+            required_x_mm=query.required_x_mm,
+            required_y_mm=query.required_y_mm,
+            required_z_mm=query.required_z_mm,
+            required_a_deg=query.required_a_deg,
+            required_rpm=query.required_rpm,
+            max_repeat_um=query.max_repeat_um,
+            required_tools=query.required_tools,
+        )
+        axis_matches = self._axis_service.filter_slots(axis_spec, expected_config_hash=self._active_config_hash)
+
+        bitmap_query = FixtureBitmapQuery(
+            required_fixtures=query.required_fixtures,
+            required_probes=query.required_probes,
+            excluded_machines=query.excluded_machines,
+        )
+        bitmap_ids = self._bitmap_service.filter_slot_ids(bitmap_query)
+        return [slot for slot in axis_matches if slot.slot_id in bitmap_ids]
+
     def search_single(self, query: SlotSearchQuery) -> SlotSearchResponse:
-        """Retrieve ranked machining slots for a single workorder without side effects."""
+        """Retrieve ranked work windows for a single workorder without side effects."""
         if query.expected_config_hash is not None and query.expected_config_hash != self._active_config_hash:
             raise StaleEpochHashError(
                 expected_hash=query.expected_config_hash,
@@ -102,28 +134,12 @@ class MachiningSlotQueryService:
                 degraded_reason=cached.degraded_reason,
             )
 
-        axis_spec = AxisFilterSpec(
-            required_x_mm=query.required_x_mm,
-            required_y_mm=query.required_y_mm,
-            required_z_mm=query.required_z_mm,
-            required_a_deg=query.required_a_deg,
-            required_rpm=query.required_rpm,
-            max_repeat_um=query.max_repeat_um,
-            required_tools=query.required_tools,
-            window_start_min=query.window_start_min,
-            window_end_min=query.window_end_min,
-        )
-        axis_matches = self._axis_service.filter_slots(axis_spec, expected_config_hash=self._active_config_hash)
+        matched_slots = self._matching_slots(query)
 
-        bitmap_query = FixtureBitmapQuery(
-            required_fixtures=query.required_fixtures,
-            required_probes=query.required_probes,
-            excluded_machines=query.excluded_machines,
-        )
-        bitmap_ids = self._bitmap_service.filter_slot_ids(bitmap_query)
-
-        candidates = [slot for slot in axis_matches if slot.slot_id in bitmap_ids]
-        if not candidates:
+        # Time-bounded reasoning happens only after changeover prep is deducted: pull all
+        # kinematically eligible shifts, build prep-adjusted windows, then apply time bounds.
+        windows = build_work_windows(matched_slots, query, policy=self.changeover_policy)
+        if not windows:
             response = SlotSearchResponse(
                 query_id=query.query_id,
                 epoch_id=self._active_epoch_id,
@@ -137,8 +153,8 @@ class MachiningSlotQueryService:
             self._query_cache[key] = response
             return response
 
-        hits = fuse_candidate_slots(
-            candidates,
+        hits = fuse_work_windows(
+            windows,
             query,
             weights=self.channel_weights,
             rrf_k=self.rrf_k,
@@ -150,7 +166,7 @@ class MachiningSlotQueryService:
             revision=self._active_revision,
             config_hash=self._active_config_hash,
             fusion_mode=query.fusion_mode,
-            total_candidates=len(candidates),
+            total_candidates=len(windows),
             hits=tuple(hits),
             degraded_reason=None,
         )

@@ -19,7 +19,11 @@ from cnc_spindle_index.axis_spec_inverted import (
 )
 from cnc_spindle_index.core import CncWalStore
 from cnc_spindle_index.fixture_bitmap_seg import FixtureBitmapSegService
-from cnc_spindle_index.machining_slot_query import MachiningSlotQueryService, SlotSearchQuery
+from cnc_spindle_index.machining_slot_query import (
+    ChangeoverPolicy,
+    MachiningSlotQueryService,
+    SlotSearchQuery,
+)
 from cnc_spindle_index.mill_slot_stream import MillSlotStreamService, StreamValidationError
 from cnc_spindle_index.shop_epoch_commit import (
     EpochNotFoundError,
@@ -55,6 +59,17 @@ class CncWorkbenchEngine:
         sqlite_cfg = defaults.get("sqlite", {})
         retrieval_cfg = defaults.get("retrieval", {})
         bitmap_cfg = defaults.get("bitmap_segment", {})
+        changeover_cfg = defaults.get("changeover", {})
+        changeover_policy = ChangeoverPolicy(
+            pallet_quick_change_min=int(changeover_cfg.get("pallet_quick_change_min", 15)),
+            manual_swap_min=int(changeover_cfg.get("manual_swap_min", 45)),
+            pallet_fixture_keys=tuple(
+                changeover_cfg.get(
+                    "pallet_fixture_keys",
+                    ("PALLET_EROWA_148", "ZERO_POINT_96", "SCHUNK_VERO_S"),
+                )
+            ),
+        )
 
         self._lock = threading.RLock()
         self.wal_store = CncWalStore(
@@ -73,6 +88,7 @@ class CncWorkbenchEngine:
             rrf_k=int(retrieval_cfg.get("rrf_k", 60)),
             zero_var_eps=float(retrieval_cfg.get("zero_variance_eps", 1e-12)),
             channel_weights=retrieval_cfg.get("channel_weights"),
+            changeover_policy=changeover_policy,
         )
         self.receipt_service = ShopIndexReceiptService(self.wal_store)
         self.epoch_service = ShopEpochCommitService(
@@ -131,7 +147,19 @@ class CncWorkbenchEngine:
             return result.to_dict()
 
     @staticmethod
-    def _parse_search_query(raw: dict[str, Any]) -> SlotSearchQuery:
+    def _optional_int(raw: Any, key: str) -> int | None:
+        value = raw.get(key)
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError(f"{key} must be an integer minute bound")
+        return int(value)
+
+    @classmethod
+    def _parse_search_query(cls, raw: dict[str, Any]) -> SlotSearchQuery:
+        boundary_mode = str(raw.get("boundary_mode", "contain")).strip().lower()
+        if boundary_mode not in ("contain", "intersect"):
+            raise ValueError("boundary_mode must be one of: contain, intersect")
         return SlotSearchQuery(
             query_id=str(raw.get("query_id", "Q-API")),
             required_x_mm=float(raw.get("required_x_mm", 0.0)),
@@ -141,14 +169,20 @@ class CncWorkbenchEngine:
             required_rpm=int(raw.get("required_rpm", 0)),
             max_repeat_um=float(raw.get("max_repeat_um", 100.0)),
             required_tools=int(raw.get("required_tools", 0)),
-            window_start_min=raw.get("window_start_min"),
-            window_end_min=raw.get("window_end_min"),
+            window_start_min=cls._optional_int(raw, "window_start_min"),
+            window_end_min=cls._optional_int(raw, "window_end_min"),
             required_fixtures=tuple(raw.get("required_fixtures", ())),
             required_probes=tuple(raw.get("required_probes", ())),
             excluded_machines=tuple(raw.get("excluded_machines", ())),
             top_k=int(raw.get("top_k", 5)),
             fusion_mode=str(raw.get("fusion_mode", "rrf")),
             expected_config_hash=raw.get("expected_config_hash"),
+            required_duration_min=int(raw.get("required_duration_min", 0)),
+            earliest_start_min=cls._optional_int(raw, "earliest_start_min"),
+            latest_finish_min=cls._optional_int(raw, "latest_finish_min"),
+            boundary_mode=boundary_mode,
+            allow_shift_chaining=bool(raw.get("allow_shift_chaining", True)),
+            apply_changeover_prep=bool(raw.get("apply_changeover_prep", True)),
         )
 
     def search_slots(self, payload: dict[str, Any]) -> dict[str, Any]:
